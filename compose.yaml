@@ -1,0 +1,11 @@
+services:
+  api:
+    build: .
+    environment:
+      PORT: "3001"
+      DATA_DIR: /data
+    ports:
+      - "${API_PORT:-3001}:3001"
+    volumes:
+      - .:/data
+    restart: unless-stopped
