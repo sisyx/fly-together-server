@@ -55,6 +55,7 @@ type Message struct {
 type client struct {
 	id   string
 	conn *websocket.Conn
+	name string
 	send chan Message
 }
 type app struct {
@@ -511,5 +512,32 @@ func (a *app) handleMessage(c *client, msg Message) {
 			}
 			a.broadcast("position-sync", map[string]float64{"currentTime": a.state.CurrentTime, "duration": a.state.Duration}, c)
 		}
+	case "text-message":
+		var message string
+		err := json.Unmarshal(msg.Data, &message)
+		if err == nil {
+			payload := TextMessage{
+				SenderName: c.id,
+				Message:    message,
+			}
+			dataBytes, err := json.Marshal(payload)
+			if err == nil {
+				var data TextMessage
+				err = json.Unmarshal(dataBytes, &data)
+				if err == nil {
+					fmt.Println(data)
+					a.broadcast("text-message", data, nil)
+				} else {
+					fmt.Println(err)
+				}
+			} else {
+				fmt.Println(err)
+			}
+		}
 	}
+}
+
+type TextMessage struct {
+	SenderName string `json:"senderName"`
+	Message    string `json:"message"`
 }
