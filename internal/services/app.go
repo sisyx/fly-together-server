@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"os"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/dhowden/tag"
 	"github.com/gorilla/websocket"
+	"github.com/pion/webrtc/v4"
 )
 
 type Metadata struct {
@@ -57,7 +59,9 @@ type client struct {
 	conn *websocket.Conn
 	name string
 	send chan Message
+	peer *Peer
 }
+
 type app struct {
 	mu        sync.Mutex
 	dataDir   string
@@ -66,6 +70,7 @@ type app struct {
 	clients   map[*client]bool
 	host      *client
 	upgrader  websocket.Upgrader
+	members   map[string]map[*Peer]struct{}
 }
 
 func NewApp(dataDir string) (*app, error) {
@@ -74,7 +79,7 @@ func NewApp(dataDir string) (*app, error) {
 			return nil, err
 		}
 	}
-	return &app{dataDir: dataDir, savedFile: filepath.Join(dataDir, "saved-tracks.json"), clients: make(map[*client]bool), upgrader: websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}}, nil
+	return &app{dataDir: dataDir, savedFile: filepath.Join(dataDir, "saved-tracks.json"), clients: make(map[*client]bool), members: make(map[string]map[*Peer]struct{}), upgrader: websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}}, nil
 }
 func (a *app) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -455,6 +460,7 @@ func (a *app) websocket(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	defer func() {
+		a.leaveVoice(c)
 		a.mu.Lock()
 		delete(a.clients, c)
 		if a.host == c {
@@ -480,6 +486,17 @@ func (a *app) websocket(w http.ResponseWriter, r *http.Request) {
 }
 func finite(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 }
 func (a *app) handleMessage(c *client, msg Message) {
+	switch msg.Event {
+	case "voice-hello":
+		a.send(c, "voice-ready", nil)
+		return
+	case "offer":
+		a.handleVoiceOffer(c, msg.Data)
+		return
+	case "voice-leave":
+		a.leaveVoice(c)
+		return
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	switch msg.Event {
@@ -535,9 +552,222 @@ func (a *app) handleMessage(c *client, msg Message) {
 			}
 		}
 	}
+
+}
+
+func (a *app) handleVoiceOffer(c *client, data json.RawMessage) {
+	var offer struct {
+		SDP *webrtc.SessionDescription `json:"sdp"`
+	}
+	if json.Unmarshal(data, &offer) != nil || offer.SDP == nil || offer.SDP.Type != webrtc.SDPTypeOffer || offer.SDP.SDP == "" {
+		a.send(c, "voice-error", map[string]string{"error": "Offer is missing valid SDP"})
+		return
+	}
+	a.leaveVoice(c)
+	peer, err := a.newPeer(c)
+	if err != nil {
+		a.send(c, "voice-error", map[string]string{"error": err.Error()})
+		return
+	}
+	answer, err := peer.answer(*offer.SDP)
+	if err != nil {
+		log.Printf("answer room=%q: %v", peer.roomID, err)
+		peer.close()
+		a.send(c, "voice-error", map[string]string{"error": "Could not negotiate WebRTC connection: " + err.Error()})
+		return
+	}
+	a.send(c, "answer", map[string]any{"sdp": answer})
+}
+
+func (a *app) leaveVoice(c *client) {
+	a.mu.Lock()
+	peer := c.peer
+	a.mu.Unlock()
+	if peer != nil {
+		peer.close()
+	}
+}
+
+func (a *app) newPeer(c *client) (*Peer, error) {
+	outTrack, err := webrtc.NewTrackLocalStaticRTP(
+		webrtc.RTPCodecCapability{
+			MimeType:    webrtc.MimeTypeOpus,
+			ClockRate:   48000,
+			Channels:    2,
+			SDPFmtpLine: "minptime=10;useinbandfec=1",
+		},
+		"audio",
+		"voice-chat",
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create outgoing audio track: %w", err)
+	}
+
+	peer := &Peer{
+		app:      a,
+		roomID:   "voice-chat",
+		owner:    c,
+		outTrack: outTrack,
+	}
+
+	config := webrtc.Configuration{
+		ICEServers: []webrtc.ICEServer{
+			{URLs: []string{"stun:stun.l.google.com:19302"}},
+		},
+	}
+	if turnURL := os.Getenv("TURN_URL"); turnURL != "" {
+		config.ICEServers = append(config.ICEServers, webrtc.ICEServer{
+			URLs:       []string{turnURL},
+			Username:   os.Getenv("TURN_USERNAME"),
+			Credential: os.Getenv("TURN_CREDENTIAL"),
+		})
+	}
+
+	pc, err := webrtc.NewPeerConnection(config)
+	if err != nil {
+		return nil, fmt.Errorf("create peer connection: %w", err)
+	}
+	peer.pc = pc
+
+	sender, err := pc.AddTrack(outTrack)
+	if err != nil {
+		_ = pc.Close()
+		return nil, fmt.Errorf("add outgoing audio track: %w", err)
+	}
+
+	go func() {
+		for {
+			if _, _, err := sender.ReadRTCP(); err != nil {
+				return
+			}
+		}
+	}()
+
+	pc.OnTrack(func(remote *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+		if remote.Kind() != webrtc.RTPCodecTypeAudio {
+			return
+		}
+		log.Printf("audio track received: room=%q codec=%s", "voice-chat", remote.Codec().MimeType)
+
+		// This is the SFU forwarding loop: read RTP from this participant
+		// and write the same RTP packets to the other participant's track.
+		for {
+			packet, _, err := remote.ReadRTP()
+			if err != nil {
+				log.Printf("track read ended room=%q: %v", "voice-chat", err)
+				return
+			}
+			if destination := a.otherPeer(peer); destination != nil {
+				// The destination track may not be bound yet if the other
+				// participant has not completed negotiation. Dropping those
+				// early packets is harmless.
+				_ = destination.outTrack.WriteRTP(packet)
+			}
+		}
+	})
+
+	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+		log.Printf("peer connection room=%q state=%s", "voice-chat", state)
+		if state == webrtc.PeerConnectionStateFailed {
+			// Close asynchronously: PeerConnection.Close may itself trigger
+			// another state callback.
+			go peer.close()
+		}
+	})
+
+	if err := a.addPeer(peer); err != nil {
+		_ = pc.Close()
+		return nil, err
+	}
+	return peer, nil
 }
 
 type TextMessage struct {
 	SenderName string `json:"senderName"`
 	Message    string `json:"message"`
+}
+
+type Peer struct {
+	app      *app
+	roomID   string
+	owner    *client
+	pc       *webrtc.PeerConnection
+	outTrack *webrtc.TrackLocalStaticRTP
+	closeOne sync.Once
+}
+
+func (a *app) addPeer(peer *Peer) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	members := a.members[peer.roomID]
+	if members == nil {
+		members = make(map[*Peer]struct{})
+		a.members[peer.roomID] = members
+	}
+	if len(members) >= 2 {
+		return errors.New("this room already has two participants")
+	}
+	members[peer] = struct{}{}
+	peer.owner.peer = peer
+	return nil
+}
+
+func (a *app) removePeer(peer *Peer) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	members := a.members[peer.roomID]
+	delete(members, peer)
+	if peer.owner.peer == peer {
+		peer.owner.peer = nil
+	}
+	if len(members) == 0 {
+		delete(a.members, peer.roomID)
+	}
+}
+
+func (p *Peer) close() {
+	p.closeOne.Do(func() {
+		p.app.removePeer(p)
+		if p.pc != nil {
+			_ = p.pc.Close()
+		}
+		log.Printf("peer left room=%q", p.roomID)
+	})
+}
+
+func (p *Peer) answer(offer webrtc.SessionDescription) (*webrtc.SessionDescription, error) {
+	if err := p.pc.SetRemoteDescription(offer); err != nil {
+		return nil, fmt.Errorf("set remote description: %w", err)
+	}
+
+	answer, err := p.pc.CreateAnswer(nil)
+	if err != nil {
+		return nil, fmt.Errorf("create answer: %w", err)
+	}
+
+	gatherComplete := webrtc.GatheringCompletePromise(p.pc)
+	if err := p.pc.SetLocalDescription(answer); err != nil {
+		return nil, fmt.Errorf("set local description: %w", err)
+	}
+	<-gatherComplete
+
+	local := p.pc.LocalDescription()
+	if local == nil {
+		return nil, errors.New("local description is nil after ICE gathering")
+	}
+	return local, nil
+}
+
+func (a *app) otherPeer(peer *Peer) *Peer {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	for candidate := range a.members[peer.roomID] {
+		if candidate != peer {
+			return candidate
+		}
+	}
+	return nil
 }

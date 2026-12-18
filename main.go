@@ -7,9 +7,6 @@ import (
 	"os"
 )
 
-
-
-
 func main() {
 	dataDir := os.Getenv("DATA_DIR")
 	if dataDir == "" {
